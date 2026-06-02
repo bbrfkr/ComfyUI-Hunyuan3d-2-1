@@ -250,7 +250,14 @@ class MetaData:
         self.mrs_upscaled = None
         self.mesh_file = None
     
-        
+
+# --- bbrfkr patch: shape パイプラインを VRAM 常駐させるための単一スロットキャッシュ ---
+# 元実装は Hy3DMeshGenerator がロード→推論→`del pipeline` を毎回行うため、
+# 入力画像が変わるたびに from_single_file でフル再ロードが走り VRAM が解放されていた。
+# 同一 (model_path, attention_mode) なら一度ロードしたパイプラインを使い回す。
+# モデルを切り替えたときだけ前のものを解放して載せ替える（VRAM 累積を防ぐ）。
+_HY3D_SHAPE_PIPELINE_CACHE = {"key": None, "pipeline": None}
+
 class Hy3DMeshGenerator:
     @classmethod
     def INPUT_TYPES(s):
@@ -281,36 +288,50 @@ class Hy3DMeshGenerator:
         #import torchvision.transforms as T
 
         model_path = folder_paths.get_full_path("diffusion_models", model)
-        
-        pipeline = Hunyuan3DDiTFlowMatchingPipeline.from_single_file(
-            config_path=os.path.join(script_directory, 'configs', 'dit_config_2_1.yaml'),
-            ckpt_path=model_path,
-            offload_device=offload_device,
-            attention_mode=attention_mode)
-        
+
+        # bbrfkr patch: 同一モデルならキャッシュ済みパイプラインを再利用し、
+        # 異なるモデルに切り替わったときだけ前のものを解放して載せ替える。
+        cache_key = (model_path, attention_mode)
+        if _HY3D_SHAPE_PIPELINE_CACHE["key"] != cache_key:
+            _HY3D_SHAPE_PIPELINE_CACHE["pipeline"] = None  # 旧モデルを解放
+            _HY3D_SHAPE_PIPELINE_CACHE["key"] = None
+            mm.soft_empty_cache()
+            torch.cuda.empty_cache()
+            gc.collect()
+
+            pipeline = Hunyuan3DDiTFlowMatchingPipeline.from_single_file(
+                config_path=os.path.join(script_directory, 'configs', 'dit_config_2_1.yaml'),
+                ckpt_path=model_path,
+                offload_device=offload_device,
+                attention_mode=attention_mode)
+
+            _HY3D_SHAPE_PIPELINE_CACHE["pipeline"] = pipeline
+            _HY3D_SHAPE_PIPELINE_CACHE["key"] = cache_key
+
+        pipeline = _HY3D_SHAPE_PIPELINE_CACHE["pipeline"]
+
         # to_pil = T.ToPILImage()
         # image = to_pil(image[0].permute(2, 0, 1))
-        
+
         # if image.mode == 'RGB':
             # rembg = BackgroundRemover()
             # image = rembg(image)
-            
+
         image = tensor2pil(image)
-        
+
         latents = pipeline(
             image=image,
             num_inference_steps=steps,
             guidance_scale=guidance_scale,
             generator=torch.manual_seed(seed)
             )
-            
-        del pipeline
-        #del vae
-        
+
+        # bbrfkr patch: `del pipeline` は行わない（キャッシュで GPU 常駐を維持）。
+        # empty_cache は未使用の予約メモリ解放のみでモデル重みは残る。
         mm.soft_empty_cache()
         torch.cuda.empty_cache()
-        gc.collect()            
-        
+        gc.collect()
+
         return (latents,)
         
 # class Hy3D21MultiViewsMeshGenerator:
